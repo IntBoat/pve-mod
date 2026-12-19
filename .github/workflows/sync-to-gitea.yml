@@ -1,0 +1,184 @@
+name: Sync to Gitea
+
+# GitHub is the primary repository. Pushes (any branch or tag) and branch/tag
+# deletions sync refs to the Gitea copy at git.zedo.dev, where Issues and
+# Actions (test + production deploys) live. Gitea is a mirror only.
+#
+# The three sync jobs are independent on purpose:
+#   - sync-master:     protected master, fast-forward push ONLY (never --force,
+#                    --force-with-lease, mirror/+refspec or --prune). If master
+#                    cannot fast-forward this job fails clearly; converge the
+#                    branches with a true merge commit on GitHub instead.
+#   - sync-branches: non-master branches (force mirror + deletion of branches
+#                    removed on GitHub, never master).
+#   - sync-tags:     tags except nightly / nightly-* (Gitea CI owns those).
+# A failure in one job can never prevent the others from running, so a
+# diverged master or a branch push failure can never block a tag from reaching
+# Gitea and triggering the production CI deploy.
+#
+# Logic / unit tests live under .gitea/workflows (not here) so Gitea
+# act_runner owns test CI; this workflow is the GitHub-side mirror only.
+on:
+  push:
+    branches: ["**"]
+    tags: ["**"]
+  delete:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-to-gitea
+  cancel-in-progress: false
+
+jobs:
+  sync-master:
+    # Gitea Actions also reads .github/workflows; only run on GitHub.
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch branches and tags from GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q --bare mirror.git
+          cd mirror.git
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            fetch -q --prune "https://github.com/${GITHUB_REPOSITORY}.git" \
+            '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+
+      - name: Push master to Gitea (fast-forward only)
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          # Optional repo variable when the Gitea repo has a different path.
+          GITEA_REPO: ${{ vars.GITEA_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEA_TOKEN:-}" ]; then
+            echo "GitHub Actions secret GITEA_TOKEN is empty." >&2
+            exit 1
+          fi
+          cd mirror.git
+          if ! git show-ref -q --verify refs/heads/master; then
+            echo "No master branch on GitHub; nothing to sync (master is never deleted on Gitea)."
+            exit 0
+          fi
+          TARGET="${GITEA_REPO:-IntBoat/${GITHUB_REPOSITORY##*/}}"
+          REMOTE="https://oauth2:${GITEA_TOKEN}@git.zedo.dev/${TARGET}.git"
+          # Normal push only: no force flag, no plus-refspec, no prune. Gitea master
+          # is protected; a non-fast-forward must fail here, never be forced.
+          if ! git push "$REMOTE" 'refs/heads/master:refs/heads/master'; then
+            echo "::error::Gitea master cannot fast-forward to GitHub master. The branches have diverged: converge them with a true merge commit on GitHub (merge Gitea master into GitHub master, do not squash) and push again. Master was NOT force-pushed."
+            exit 1
+          fi
+
+  sync-branches:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch branches and tags from GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q --bare mirror.git
+          cd mirror.git
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            fetch -q --prune "https://github.com/${GITHUB_REPOSITORY}.git" \
+            '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+
+      - name: Mirror non-master branches to Gitea
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          GITEA_REPO: ${{ vars.GITEA_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEA_TOKEN:-}" ]; then
+            echo "GitHub Actions secret GITEA_TOKEN is empty." >&2
+            exit 1
+          fi
+          cd mirror.git
+          TARGET="${GITEA_REPO:-IntBoat/${GITHUB_REPOSITORY##*/}}"
+          REMOTE="https://oauth2:${GITEA_TOKEN}@git.zedo.dev/${TARGET}.git"
+
+          # Force-mirror every branch except master (master is sync-master's job,
+          # fast-forward only). Explicit refspecs, so master is never touched.
+          git for-each-ref --format='%(refname:strip=2)' refs/heads > ../branches.txt
+          : > ../refspecs.txt
+          while IFS= read -r b; do
+            [ -n "$b" ] || continue
+            [ "$b" = "master" ] && continue
+            printf '+refs/heads/%s:refs/heads/%s\n' "$b" "$b" >> ../refspecs.txt
+          done < ../branches.txt
+          if [ -s ../refspecs.txt ]; then
+            xargs -n 200 git push --force "$REMOTE" < ../refspecs.txt
+          fi
+
+          # Delete Gitea branches that no longer exist on GitHub (never master).
+          # Computed explicitly instead of --prune so master can never be pruned.
+          git ls-remote --heads "$REMOTE" \
+            | sed 's#.*refs/heads/##' > ../gitea-branches.txt
+          : > ../deletions.txt
+          while IFS= read -r b; do
+            [ -n "$b" ] || continue
+            [ "$b" = "master" ] && continue
+            if ! grep -Fxq "$b" ../branches.txt; then
+              printf ':refs/heads/%s\n' "$b" >> ../deletions.txt
+            fi
+          done < ../gitea-branches.txt
+          if [ -s ../deletions.txt ]; then
+            xargs -n 200 git push "$REMOTE" < ../deletions.txt
+          fi
+
+  sync-tags:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch branches and tags from GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q --bare mirror.git
+          cd mirror.git
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            fetch -q --prune "https://github.com/${GITHUB_REPOSITORY}.git" \
+            '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+
+      - name: Mirror tags to Gitea
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          GITEA_REPO: ${{ vars.GITEA_REPO }}
+          EVENT_NAME: ${{ github.event_name }}
+          DELETED_REF_TYPE: ${{ github.event.ref_type }}
+          DELETED_REF: ${{ github.event.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEA_TOKEN:-}" ]; then
+            echo "GitHub Actions secret GITEA_TOKEN is empty." >&2
+            exit 1
+          fi
+          cd mirror.git
+          TARGET="${GITEA_REPO:-IntBoat/${GITHUB_REPOSITORY##*/}}"
+          REMOTE="https://oauth2:${GITEA_TOKEN}@git.zedo.dev/${TARGET}.git"
+          is_nightly() { case "$1" in nightly|nightly-*) return 0;; *) return 1;; esac; }
+
+          # Force-push every tag except nightly / nightly-*, no prune, so a
+          # version tag always reaches Gitea and triggers production CI.
+          git for-each-ref --format='%(refname:strip=2)' refs/tags > ../tags.txt
+          : > ../refspecs.txt
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            is_nightly "$t" && continue
+            printf '+refs/tags/%s:refs/tags/%s\n' "$t" "$t" >> ../refspecs.txt
+          done < ../tags.txt
+          if [ -s ../refspecs.txt ]; then
+            xargs -n 200 git push --force "$REMOTE" < ../refspecs.txt
+          fi
+
+          # A tag deleted on GitHub is deleted on Gitea too (nightly excluded).
+          if [ "$EVENT_NAME" = "delete" ] && [ "$DELETED_REF_TYPE" = "tag" ] && ! is_nightly "$DELETED_REF"; then
+            git push "$REMOTE" ":refs/tags/${DELETED_REF}" || true
+          fi
